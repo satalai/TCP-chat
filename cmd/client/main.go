@@ -2,167 +2,236 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
+	"time"
+
+	"tcp-chat/internal/protocol"
 )
 
-func ensure(reader *bufio.Reader) {
-	fmt.Println("请输入回车键继续")
-	reader.ReadString('\n')
+const (
+	continuePrompt = "请输入回车键继续"
+	requestTimeout = 10 * time.Second
+	menu           = `
+------菜单-------
+1.查询在线用户
+2.私聊模式
+3.公聊模式
+0.退出
+请选择操作:`
+)
+
+// 用来把一次键盘读取的内容和错误打包，通过channel从readInput传给菜单
+type inputLine struct {
+	text string
+	err  error
 }
 
-func handleSendMessage(conn net.Conn, whoDone <-chan struct{}, toDone <-chan struct{}, username string) {
-	reader := bufio.NewReader(os.Stdin)
-	for {
-		fmt.Println()
-		fmt.Println("------菜单-------")
-		fmt.Println("1.查询在线用户")
-		fmt.Println("2.私聊模式")
-		fmt.Println("3.公聊模式")
-		fmt.Println("0.退出")
-		fmt.Print("请选择操作:" + "\n")
-
-		msg, err := reader.ReadString('\n')
-
-		if err != nil {
-			fmt.Println("读取消息失败:", err)
-			return
+func readInput(input io.Reader, done <-chan struct{}) <-chan inputLine {
+	lines := make(chan inputLine)
+	go func() {
+		defer close(lines)
+		reader := bufio.NewReader(input)
+		for {
+			text, err := reader.ReadString('\n')
+			select {
+			case lines <- inputLine{strings.TrimRight(text, "\r\n"), err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
 		}
+	}()
+	return lines
+}
 
-		msg = strings.TrimRight(msg, "\r\n")
+type serverEvent struct {
+	frame protocol.Frame
+	err   error
+}
 
-		if msg == "0" {
-			fmt.Println("退出程序")
-			return
-		} else if msg == "1" {
-			_, err = conn.Write([]byte("who" + "\n"))
-			<-whoDone
-			ensure(reader)
-		} else if msg == "2" {
-			fmt.Println("请选择聊天用户(输入名字):")
-			_, err = conn.Write([]byte("who" + "\n"))
-			if err != nil{
-				fmt.Println("查询在线用户失败:",err)
-				continue
-			}
-
-			<-whoDone
-
-			ToUser, err := reader.ReadString('\n')
+func readServer(conn net.Conn, done <-chan struct{}) <-chan serverEvent {
+	// 等待回车时终端不消费推送，消息暂存在这里。
+	events := make(chan serverEvent, 1024)
+	go func() {
+		defer close(events)
+		decoder := json.NewDecoder(conn)
+		for {
+			var frame protocol.Frame
+			err := decoder.Decode(&frame)
 			if err != nil {
-				fmt.Println("读取用户失败:", err)
+				err = fmt.Errorf("读取服务器消息失败: %w", err)
+			}
+			select {
+			case events <- serverEvent{frame, err}:
+			case <-done:
 				return
 			}
-
-			ToUser = strings.TrimRight(ToUser,"\r\n")
-
-			if ToUser == username{
-				fmt.Println("不能给自己发消息")
-				continue
-			}
-
-			fmt.Println("请输入私聊消息:")
-
-			PrivateMsg, err := reader.ReadString('\n')
 			if err != nil {
-				fmt.Println("私聊消息读取失败:", err)
 				return
 			}
-			PrivateMsg = strings.TrimRight(PrivateMsg, "\r\n")
+		}
+	}()
+	return events
+}
 
-			if _, err = conn.Write([]byte("to|" + ToUser + "|" + PrivateMsg + "\n")); err != nil {
-				fmt.Println("发送私聊消息失败:", err)
-				continue
+// 只有终端循环可以打印。读取网络和键盘的 goroutine 只传递数据。
+type terminal struct {
+	conn   net.Conn
+	out    io.Writer
+	input  <-chan inputLine
+	events <-chan serverEvent
+}
+
+func (t *terminal) showPush(event serverEvent) error {
+	if event.err != nil {
+		return event.err
+	}
+	if event.frame.Kind != protocol.Push {
+		return fmt.Errorf("收到意外的服务端消息: %q", event.frame.Kind)
+	}
+	fmt.Fprintln(t.out, event.frame.Text)
+	return nil
+}
+
+func (t *terminal) readLine(prompt string) (string, error) {
+	fmt.Fprintln(t.out, prompt)
+	for {
+		select {
+		case line := <-t.input:
+			return line.text, line.err
+		case event := <-t.events:
+			if err := t.showPush(event); err != nil {
+				return "", err
 			}
-
-			// 关键同步点：等服务器把回执发回来、readMessage 打印完，
-			// 再提示"请输入回车键继续"，保证回执不被菜单冲掉。
-			<-toDone
-			ensure(reader)
-		} else if msg == "3" {
-			fmt.Println("请输入公聊消息:")
-			PublicMsg, _ := reader.ReadString('\n')
-			PublicMsg = strings.TrimRight(PublicMsg, "\r\n")
-			_, err = conn.Write([]byte(PublicMsg + "\n"))
-			ensure(reader)
-		} else {
-			fmt.Println("请输入合法数字")
 		}
 	}
 }
-func readMessage(conn net.Conn, whoDone chan<- struct{}, toDone chan<- struct{}) {
-	reader := bufio.NewReader(conn)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			fmt.Println("读取服务器消息失败：", err)
-			// 连接已断，菜单可能正阻塞在 <-whoDone / <-toDone 上，
-			// 这里补发一个信号，避免永久卡死。
-			select {
-			case whoDone <- struct{}{}:
-			default:
-			}
-			select {
-			case toDone <- struct{}{}:
-			default:
-			}
-			return
+
+// 一次只发一个请求，收到完整 Reply 才返回，可同时显示聊天推送。
+func (t *terminal) request(command string) (string, error) {
+	if err := t.conn.SetDeadline(time.Now().Add(requestTimeout)); err != nil {
+		return "", err
+	}
+	defer t.conn.SetDeadline(time.Time{})
+	if _, err := fmt.Fprintln(t.conn, command); err != nil {
+		return "", fmt.Errorf("发送请求失败: %w", err)
+	}
+	for event := range t.events {
+		if event.err == nil && event.frame.Kind == protocol.Reply {
+			return event.frame.Text, nil
 		}
-		line = strings.TrimSpace(line)
+		if err := t.showPush(event); err != nil {
+			return "", err
+		}
+	}
+	return "", io.ErrUnexpectedEOF
+}
 
-		switch {
-		case line == "WHO_BEGIN":
-			fmt.Println("在线用户: ")
+// 菜单操作统一在这里打印结果和提示。按回车之前不会打印任何推送。
+func (t *terminal) pause(reply string) error {
+	if reply != "" {
+		fmt.Fprintln(t.out, reply)
+	}
+	fmt.Fprintln(t.out, continuePrompt)
+	if line := <-t.input; line.err != nil {
+		return line.err
+	}
+	// 只处理已经排队的消息，持续有推送也能回到菜单。
+	for pending := len(t.events); pending > 0; pending-- {
+		if err := t.showPush(<-t.events); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-		case line == "WHO_END":
-			whoDone <- struct{}{} //通知菜单：列表已经完整返回
+func (t *terminal) privateMessage(username string) (string, error) {
+	users, err := t.request("who")
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprintln(t.out, users)
+	toUser, err := t.readLine("请选择聊天用户(输入名字):")
+	if err != nil {
+		return "", err
+	}
+	if toUser == username {
+		return "不能给自己发消息", nil
+	}
+	message, err := t.readLine("请输入私聊消息:")
+	if err != nil {
+		return "", err
+	}
+	return t.request("to|" + toUser + "|" + message)
+}
 
-		case line == "TO_END":
-			toDone <- struct{}{} //通知菜单：私聊回执已经打印完
-
+func (t *terminal) run(username string) error {
+	for {
+		choice, err := t.readLine(menu)
+		if err != nil {
+			return err
+		}
+		var reply string
+		switch choice {
+		case "0":
+			fmt.Fprintln(t.out, "退出程序")
+			return nil
+		case "1":
+			reply, err = t.request("who")
+		case "2":
+			reply, err = t.privateMessage(username)
+		case "3":
+			var message string
+			message, err = t.readLine("请输入公聊消息:")
+			if err == nil {
+				reply, err = t.request(message)
+			}
 		default:
-			fmt.Println(line)
+			fmt.Fprintln(t.out, "请输入合法数字")
+			continue
 		}
-
+		if err != nil {
+			return err
+		}
+		if err := t.pause(reply); err != nil {
+			return err
+		}
 	}
+}
 
+func runClient(conn net.Conn, input io.Reader, out io.Writer) error {
+	done := make(chan struct{})
+	defer close(done)
+	t := terminal{conn: conn, out: out, input: readInput(input, done), events: readServer(conn, done)}
+	fmt.Fprintln(out, "已连接到服务器")
+	username, err := t.readLine("请输入用户名")
+	if err != nil {
+		return err
+	}
+	username = strings.TrimSpace(username)
+	reply, err := t.request(protocol.FramedLoginPrefix + username)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, reply)
+	return t.run(username)
 }
 
 func main() {
-	whoDone := make(chan struct{}, 1)
-	toDone := make(chan struct{}, 1)
-	//创建conn连接
 	conn, err := net.Dial("tcp", "localhost:8080")
 	if err != nil {
 		fmt.Println("连接失败:", err)
 		return
 	}
-
 	defer conn.Close()
-
-	fmt.Println("已连接到服务器")
-
-	// 启动一个 goroutine 来读取服务器发送的消息
-	go readMessage(conn, whoDone, toDone)
-
-	fmt.Println("请输入用户名")
-	var username string
-	fmt.Scanln(&username)
-
-	_, err = conn.Write([]byte(username + "\n"))
-
-	if err != nil {
-		fmt.Println("发送用户名失败:", err)
-		return
+	if err := runClient(conn, os.Stdin, os.Stdout); err != nil && err != io.EOF {
+		fmt.Println(err)
 	}
-
-	fmt.Println("用户名设置成功")
-
-	// 启动一个 goroutine 来处理发送消息
-	go handleSendMessage(conn, whoDone, toDone, username)
-
-	// 阻塞主 goroutine，防止程序退出
-	select {}
 }

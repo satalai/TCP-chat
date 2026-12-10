@@ -11,12 +11,15 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"tcp-chat/internal/protocol"
 )
 
 // verbose 控制每个连接的日志（接入、断开、读写失败）
@@ -34,9 +37,10 @@ const maxBatch = 128
 var kickedCount atomic.Int64
 
 type user struct {
-	conn  net.Conn
-	name  string //受 userManager 的锁保护
-	group string //所在组，空串=大厅；受 userManager 的锁保护
+	conn   net.Conn
+	name   string //受 userManager 的锁保护
+	group  string //所在组，空串=大厅；受 userManager 的锁保护
+	framed bool   // 登录时确定，之后不变
 
 	out       chan []byte   //发送队列：所有要发给这个客户端的数据都先进这里
 	done      chan struct{} //连接清理时关闭，通知写 goroutine 退出
@@ -92,6 +96,31 @@ func (u *user) send(data []byte) {
 	case u.out <- data:
 	default:
 		u.kick()
+	}
+}
+
+func (u *user) pushFrame(text string) []byte {
+	if u.framed {
+		return protocol.Encode(protocol.Push, text)
+	}
+	return []byte(text + "\n")
+}
+
+const onlineUsersHeading = "在线用户:"
+
+func (u *user) reply(request, text string) {
+	if u.framed {
+		u.send(protocol.Encode(protocol.Reply, text))
+		return
+	}
+	// 兼容旧客户端的文本协议。新客户端不需要任何命令专用的结束标记。
+	switch {
+	case request == "who":
+		u.send([]byte("WHO_BEGIN" + strings.TrimPrefix(text, onlineUsersHeading) + "\nWHO_END\n"))
+	case strings.HasPrefix(request, "to|"):
+		u.send([]byte(text + "\nTO_END\n"))
+	case text != "":
+		u.send([]byte(text + "\n"))
 	}
 }
 
@@ -211,46 +240,42 @@ func (um *userManager) joinGroup(u *user, group string) {
 	um.addToGroupLocked(u)
 }
 
-// 服务器向特定客户端发消息：只是入队，不阻塞、不拿 um 的锁、不直接写网络。
-func (um *userManager) sendMessageToUser(u *user, message string) {
-	u.send([]byte(message))
-}
-
 // 广播函数：只发给和发送者同组的人（组名空串=大厅，大厅的人互相可见）
 // 持读锁的时间只有"遍历同组成员并入队"，入队不阻塞，所以锁很快就放。
 func (um *userManager) broadcast(sender *user, message string) {
 	um.RLock()
-	line := []byte(sender.name + ": " + message + "\n") //所有接收者共用同一份只读数据
-	for u := range um.groups[sender.group] {            //这里u是同组的用户*user，这里的range只用了第一个key(*user)，value是空的struct{}，因为我们只关心key
-		if u != sender {
-			u.send(line)
+	text := sender.name + ": " + message
+	plain := []byte(text + "\n")
+	var framed []byte
+	for u := range um.groups[sender.group] {
+		if u == sender {
+			continue
 		}
+		if !u.framed {
+			u.send(plain)
+			continue
+		}
+		if framed == nil {
+			framed = u.pushFrame(text) // 相同格式的接收者共用一份数据。
+		}
+		u.send(framed)
 	}
 	um.RUnlock()
 }
 
-// handlePrivateMessage 处理私聊请求，消息格式：to|用户名|消息内容
-//
-// 无论成功还是失败，最后一定发送 TO_END 终止帧。客户端靠它判断
-// "这条私聊已经被服务端处理完、回执也已经发出"，从而保证
-// "已发送给 xxx" 一定打印在 "请输入回车键继续" 之前。
-// 同一个连接的所有消息走同一个队列，所以回执和 TO_END 的先后顺序不会乱。
-func (um *userManager) handlePrivateMessage(sender *user, msg string) {
-	defer um.sendMessageToUser(sender, "TO_END\n")
-
+// handlePrivateMessage 向接收者推送私聊，并把回执返回给请求分发层。
+func (um *userManager) handlePrivateMessage(sender *user, msg string) string {
 	// 用 SplitN 限制成 3 段：消息内容里自带 "|" 时才不会被截断。
 	parts := strings.SplitN(msg, "|", 3)
 	if len(parts) < 3 || parts[1] == "" {
-		um.sendMessageToUser(sender, "消息格式不正确，请使用 to|用户名|消息内容\n")
-		return
+		return "消息格式不正确，请使用 to|用户名|消息内容"
 	}
 	//要发送的目标用户名
 	remoteName := parts[1]
 	content := parts[2]
 
 	if content == "" {
-		um.sendMessageToUser(sender, "消息内容不能为空\n")
-		return
+		return "消息内容不能为空"
 	}
 
 	// 查找目标用户，同时在锁里把 sender.name 读出来（name 会被并发的 rename 修改）
@@ -260,18 +285,16 @@ func (um *userManager) handlePrivateMessage(sender *user, msg string) {
 	um.RUnlock()
 
 	if remoteUser == nil {
-		um.sendMessageToUser(sender, "用户不存在\n")
-		return
+		return "用户不存在"
 	}
 
 	// 先发给对方，再回执给发送者。remoteName 就是查询时用的名字，不用再读 remoteUser.name
-	remoteUser.send([]byte(senderName + ": " + content + "\n"))
-	um.sendMessageToUser(sender, "已发送给 "+remoteName+": "+content+"\n")
+	remoteUser.send(remoteUser.pushFrame(senderName + ": " + content))
+	return "已发送给 " + remoteName + ": " + content
 }
 
-// listUsers 把在线用户拼成一整块数据一次入队，比逐行入队省队列槽位。
-// 就是实现who的功能
-func (um *userManager) listUsers(requester *user) {
+// listUsers 把在线用户拼成一份完整结果。
+func (um *userManager) listUsers() string {
 	um.RLock()
 	names := make([]string, 0, len(um.byName))
 	for name := range um.byName {
@@ -281,13 +304,12 @@ func (um *userManager) listUsers(requester *user) {
 
 	sort.Strings(names) //map 遍历顺序是随机的，排个序让每次看到的编号稳定
 
-	var sb strings.Builder //字符串拼接很贵，Builder维护了一个可变的字节切片，可以节省内存分配和拷贝，避免每次拼接都创建新的字符串
-	sb.WriteString("WHO_BEGIN\n")
+	var sb strings.Builder
+	sb.WriteString(onlineUsersHeading)
 	for i, name := range names {
-		fmt.Fprintf(&sb, "%d.%s\n", i+1, name) //这里是将用户名单写入sb中，i+1是编号，name是用户名
+		fmt.Fprintf(&sb, "\n%d.%s", i+1, name)
 	}
-	sb.WriteString("WHO_END\n")
-	requester.send([]byte(sb.String()))
+	return sb.String()
 }
 
 // readUser 读取客户端发来的用户名，创建一个 user 实例。读失败返回 nil。
@@ -300,8 +322,10 @@ func readUser(conn net.Conn, reader *bufio.Reader) *user {
 		}
 		return nil
 	}
-	//调用newUser创建实例
-	return newUser(conn, strings.TrimSpace(name))
+	name, framed := strings.CutPrefix(name, protocol.FramedLoginPrefix)
+	u := newUser(conn, strings.TrimSpace(name))
+	u.framed = framed
+	return u
 }
 
 func handleConnection(conn net.Conn, userManager *userManager, db *sql.DB) {
@@ -318,11 +342,14 @@ func handleConnection(conn net.Conn, userManager *userManager, db *sql.DB) {
 
 	// 注册之前还没有 writeLoop，这里直接写；写完就关，只有一行，不会卡。
 	if !userManager.addUser(currentUser) {
-		conn.Write([]byte("用户名已被占用，请换一个名字重新连接\n"))
+		conn.Write(currentUser.pushFrame("用户名已被占用，请换一个名字重新连接"))
 		return
 	}
 
 	go currentUser.writeLoop()
+	if currentUser.framed {
+		currentUser.send(protocol.Encode(protocol.Reply, "用户名设置成功"))
+	}
 
 	defer func() {
 		userManager.removeUser(currentUser) //先摘掉，之后的广播就不会再往它的队列里塞
@@ -350,61 +377,88 @@ func handleConnection(conn net.Conn, userManager *userManager, db *sql.DB) {
 		// 客户端每条消息末尾带换行；只去除协议分隔符。
 		msg = strings.TrimRight(msg, "\r\n")
 
-		if msg == "who" {
-			userManager.listUsers(currentUser)
-		} else if msg == "/history" {
-			userManager.RLock()
-			sender := currentUser.name
-			userManager.RUnlock()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			msgs, err := listRecentMessages(ctx, db, sender)
-			cancel()
-			if err != nil {
-				fmt.Println("查询历史消息失败", err)
-				userManager.sendMessageToUser(currentUser, fmt.Sprintf("查询历史消息失败：%v\n", err))
-				continue
-			}
-			for _, item := range msgs {
-				userManager.sendMessageToUser(currentUser, fmt.Sprintf("历史消息 #%d %s\n", item.ID, item.Content))
-			}
-
-		} else if strings.HasPrefix(msg, "rename|") {
-			newName := strings.TrimSpace(strings.SplitN(msg, "|", 2)[1])
-			if newName == "" {
-				userManager.sendMessageToUser(currentUser, "新用户名不能为空\n")
-			} else if !userManager.renameUser(currentUser, newName) {
-				userManager.sendMessageToUser(currentUser, "用户名已被占用: "+newName+"\n")
-			} else {
-				userManager.sendMessageToUser(currentUser, "用户名已修改为: "+newName+"\n")
-			}
-		} else if strings.HasPrefix(msg, "join|") {
-			//join|组名 换个组；组名留空就回大厅
-			group := strings.TrimSpace(msg[5:])
-			userManager.joinGroup(currentUser, group)
-			if group == "" {
-				userManager.sendMessageToUser(currentUser, "已回到大厅\n")
-			} else {
-				userManager.sendMessageToUser(currentUser, "已加入组: "+group+"\n")
-			}
-		} else if strings.HasPrefix(msg, "to|") {
-			userManager.handlePrivateMessage(currentUser, msg)
-		} else {
-			userManager.broadcast(currentUser, msg)
-			userManager.RLock()
-			sender := currentUser.name
-			userManager.RUnlock()
-
-			saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			id, err := saveMessage(saveCtx, db, sender, msg)
-			cancel()
-			if err != nil {
-				fmt.Println("saveMessage错误：", err)
-				continue
-			}
-			fmt.Println("消息id：", id)
-		}
+		// 新客户端的每个请求都只在这里发送一次完整回复，包括错误和空回复。
+		currentUser.reply(msg, userManager.handleRequest(currentUser, db, msg))
 	}
+}
+
+// 新命令在这里分发。处理完成后返回要显示的文字，由 handleConnection 统一回复。
+func (um *userManager) handleRequest(currentUser *user, db *sql.DB, msg string) string {
+	switch {
+	case msg == "who":
+		return um.listUsers()
+	case strings.HasPrefix(msg, "/history"):
+		return um.handleHistory(currentUser, db, strings.TrimSpace(strings.TrimPrefix(msg, "/history")))
+	case strings.HasPrefix(msg, "rename|"):
+		newName := strings.TrimSpace(msg[len("rename|"):])
+		if newName == "" {
+			return "新用户名不能为空"
+		}
+		if !um.renameUser(currentUser, newName) {
+			return "用户名已被占用: " + newName
+		}
+		return "用户名已修改为: " + newName
+	case strings.HasPrefix(msg, "join|"):
+		// join|组名 换个组；组名留空就回大厅。
+		group := strings.TrimSpace(msg[len("join|"):])
+		um.joinGroup(currentUser, group)
+		if group == "" {
+			return "已回到大厅"
+		}
+		return "已加入组: " + group
+	case strings.HasPrefix(msg, "to|"):
+		return um.handlePrivateMessage(currentUser, msg)
+	default:
+		um.broadcast(currentUser, msg)
+		um.RLock()
+		sender := currentUser.name
+		um.RUnlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		id, err := saveMessage(ctx, db, sender, msg)
+		if err != nil {
+			fmt.Println("saveMessage错误：", err)
+			if currentUser.framed {
+				return "消息已广播，但保存历史失败"
+			}
+			return ""
+		}
+		fmt.Println("消息id：", id)
+		return ""
+	}
+}
+
+func (um *userManager) handleHistory(currentUser *user, db *sql.DB, text string) string {
+	if text == "" {
+		text = "0"
+	}
+	beforeID, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return "消息ID必须是有效的整数。"
+	}
+	um.RLock()
+	sender := currentUser.name
+	um.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	msgs, err := listRecentMessages(ctx, db, sender, beforeID)
+	if err != nil {
+		fmt.Println("查询历史消息失败", err)
+		return fmt.Sprintf("查询历史消息失败：%v", err)
+	}
+	if len(msgs) == 0 {
+		return "没有更多历史消息"
+	}
+	var result strings.Builder
+	for i, item := range msgs {
+		if i > 0 {
+			result.WriteByte('\n')
+		}
+		fmt.Fprintf(&result, "历史消息 #%d %s", item.ID, item.Content)
+	}
+	return result.String()
 }
 
 func main() {
@@ -494,20 +548,23 @@ type Message struct {
 	Content string
 }
 
-func listRecentMessages(ctx context.Context, db *sql.DB, sender string) ([]Message, error) {
-	var msgs []Message
-	rows, err := db.QueryContext(ctx, `
-	SELECT id,content
-	FROM messages
-	WHERE sender = ? 
-	ORDER BY id DESC
-	LIMIT 2
-	`, sender)
+func listRecentMessages(ctx context.Context, db *sql.DB, sender string, beforeID int64) ([]Message, error) {
+	query := "SELECT id,content FROM messages WHERE sender = ?"
+	args := []any{sender}
+	msgs := []Message{}
+
+	if beforeID > 0 {
+		query += " AND id < ?"
+		args = append(args, beforeID)
+	}
+
+	query += " ORDER BY id DESC LIMIT 2"
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("查询消息失败：%w", err)
+		fmt.Println("查询错误:", err)
+		return nil, err
 	}
 	defer rows.Close()
-
 	for rows.Next() {
 		var msg Message
 
